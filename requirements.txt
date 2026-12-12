@@ -1,0 +1,15 @@
+# Install PyTorch first, from https://pytorch.org (pick CUDA 12.8 or newer for RTX 50-series GPUs), then:
+ultralytics>=8.4
+imagehash
+albumentations
+huggingface_hub
+kagglehub
+opencv-python
+scikit-learn
+scipy
+pandas
+matplotlib
+seaborn
+tqdm
+jupyter
+ipykernel

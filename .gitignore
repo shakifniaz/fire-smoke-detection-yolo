@@ -1,0 +1,10 @@
+data/
+runs/
+results/
+yolov5/
+incoming/
+*.pt
+*.zip
+.ipynb_checkpoints/
+__pycache__/
+notebooks/fsd_utils.py
