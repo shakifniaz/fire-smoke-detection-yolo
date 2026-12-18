@@ -7,7 +7,7 @@ import nbformat as nbf
 HERE = Path(__file__).parent
 OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "notebooks"
 OUT.mkdir(parents=True, exist_ok=True)
-UTILS = (HERE / "fsd_utils.py").read_text()
+UTILS = (HERE / "fsd_utils.py").read_text(encoding="utf-8")
 
 
 def md(s):
@@ -21,23 +21,38 @@ def code(s):
 SETUP_MD = """
 **How to run**
 - **Kaggle:** Settings → Accelerator **GPU T4 x2 or P100**, Internet **On**. For long runs use **Save Version → Save & Run All (Commit)** so it keeps running with the browser closed; results appear under the version's **Output** tab.
+- **Colab:** Runtime → Change runtime type → pick a GPU, then Run all. Allow Google Drive when asked: runs and results are saved in
+  the Drive folder `fire-smoke-detection`. Keep the tab open while it trains.
 - **Laptop:** open this folder in VS Code, pick the **Python (fire)** kernel, Run All.
-- When it finishes, upload the zip named at the end of the notebook to the project chat.
+- The datasets download by themselves. On Kaggle, attaching `home-fire-dataset` and `smoke-fire-detection-yolo` with **Add Input** is faster.
+- When it finishes, put the zip named at the end of the notebook in the shared Drive folder.
 """
 
 INSTALL = """
 # Install anything missing (fast if already installed)
-import importlib.util, subprocess, sys
-for pkg, mod in [("ultralytics", "ultralytics"), ("imagehash", "imagehash"), ("albumentations", "albumentations"),
-                 ("huggingface_hub", "huggingface_hub"), ("kagglehub", "kagglehub"), ("opencv-python", "cv2"),
+import importlib.metadata, importlib.util, subprocess, sys
+for pkg, mod in [("imagehash", "imagehash"), ("albumentations", "albumentations"),
+                 ("kagglehub", "kagglehub"), ("opencv-python", "cv2"),
                  ("scikit-learn", "sklearn"), ("pandas", "pandas"), ("matplotlib", "matplotlib"), ("seaborn", "seaborn")]:
     if importlib.util.find_spec(mod) is None:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg])
+# One fixed Ultralytics version for the whole team, installed before anything imports it
+ULTRALYTICS = "8.4.247"
+try:
+    have = importlib.metadata.version("ultralytics")
+except importlib.metadata.PackageNotFoundError:
+    have = None
+if have != ULTRALYTICS:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", f"ultralytics=={ULTRALYTICS}"], check=True)
 """
 
 WRITE_UTILS = "%%writefile fsd_utils.py\n" + UTILS
 
 IMPORT = """
+import sys
+if "google.colab" in sys.modules:   # Colab: save runs and results to Google Drive
+    from google.colab import drive
+    drive.mount("/content/drive")
 import importlib, fsd_utils
 importlib.reload(fsd_utils)
 from fsd_utils import *
@@ -63,10 +78,10 @@ def save(name, cells):
 # 01 data audit
 # ======================================================================================
 save("01_data_audit.ipynb", header("01 · Download and audit the datasets", """
-Downloads **IFireSmoke** (the paper's indoor dataset, from Hugging Face), **D-Fire** (external dataset, Kaggle version
+Downloads **Home-fire** (the main indoor dataset, Peng and Kim 2025), **D-Fire** (external dataset, Kaggle version
 linked from its GitHub README) and the **Zenodo Indoor Fire Smoke** dataset (Putra 2025, a second, independent indoor set used
-only for testing), maps both to one class order (**0 = fire, 1 = smoke**), builds the D-Fire subsets used for
-fine-tuning and mixed training, and writes the audit tables and figures for the report.
+only for testing), maps them to one class order (**0 = fire, 1 = smoke**), builds the D-Fire subsets used for
+fine-tuning and mixed training, splits Home-fire again so that near-copies stay together, and writes the audit tables and figures for the report.
 
 Run time: about 10 to 20 minutes, mostly downloading. GPU not needed.
 """) + [
@@ -77,28 +92,25 @@ yamls = prepare_all()
     md("## 2. Record dataset versions (for the reproducibility appendix)"),
     code("""
 AUD = RESULTS / "data_audit"; AUD.mkdir(parents=True, exist_ok=True)
-info = {"downloaded": time.strftime("%Y-%m-%d %H:%M"), "ifiresmoke_repo": IFS_HF_REPO, "dfire_source": DFIRE_KAGGLE,
+prep = json.loads((PROC / "indoor" / "done.json").read_text())
+info = {"downloaded": time.strftime("%Y-%m-%d %H:%M"), "main_dataset": MAIN_NAME, "main_source": HOMEFIRE_KAGGLE if MAIN_DATASET == "homefire" else "from the authors",
+        "main_photos_before": prep["before"], "main_photos_after": prep["after"], "split_id": prep["split_id"], "near_copy_groups": prep["groups"],
+        "zenodo_source": ZENODO_URL, "dfire_source": DFIRE_KAGGLE,
         "dfire_train_subset": DFIRE_TRAIN_SUB, "dfire_val_subset": DFIRE_VAL_SUB, "seed": SEED, "device": device_info()}
-try:
-    from huggingface_hub import HfApi
-    info["ifiresmoke_commit"] = HfApi().dataset_info(IFS_HF_REPO).sha
-except Exception as e:
-    info["ifiresmoke_commit"] = f"unknown ({e.__class__.__name__})"
-info["ifiresmoke_raw_names"] = find_names(RAW / "ifiresmoke")
 (AUD / "dataset_versions.json").write_text(json.dumps(info, indent=2, default=str))
 info
 """),
-    md("## 3. Counts per split and class\n\nPaper reports 5,000 images, 3,121 fire and 2,810 smoke instances, split 80/10/10. Any mismatch goes in the report."),
+    md("## 3. Counts per split and class\n\nHome-fire is published as 3,900 training, 1,300 validation and 1,300 test photos. We keep all photos and about the same sizes, but split them again so that near-copies are never in two splits."),
     code("""
 rows = []
-for ds, splits in [("ifs", ["train", "val", "test"]), ("dfire", ["train_sub", "val_sub", "test"]), ("zen", ["test"])]:
+for ds, splits in [("indoor", ["train", "val", "test"]), ("dfire", ["train_sub", "val_sub", "test"]), ("zen", ["test"])]:
     if not (PROC / ds / splits[-1] / "images").exists(): continue
     for s in splits:
         rows.append({"dataset": ds, "split": s, **split_stats(PROC / ds / s)})
 stats = pd.DataFrame(rows)
 stats.to_csv(AUD / "split_stats.csv", index=False)
-tot = stats[stats.dataset == "ifs"][["images", "fire_boxes", "smoke_boxes"]].sum()
-print("IFireSmoke totals:", dict(tot), "| paper: images 5000, fire 3121, smoke 2810")
+tot = stats[stats.dataset == "indoor"][["images", "fire_boxes", "smoke_boxes"]].sum()
+print(MAIN_NAME, "totals:", {k: int(v) for k, v in tot.items()}, "| published split:", prep["before"])
 stats
 """),
     md("## 4. Label overlays (check that boxes and classes look right)"),
@@ -112,7 +124,7 @@ def draw(img_path, ax):
         cv2.putText(im, CLASSES[int(c)], (int(x1), max(12, int(y1) - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
     ax.imshow(im); ax.axis("off"); ax.set_title(img_path.name[:28], fontsize=7)
 
-for ds, s in [("ifs", "train"), ("dfire", "test"), ("zen", "test")]:
+for ds, s in [("indoor", "train"), ("dfire", "test"), ("zen", "test")]:
     if not (PROC / ds / s / "images").exists(): continue
     imgs = list_images(PROC / ds / s / "images")
     random.Random(0).shuffle(imgs)
@@ -132,14 +144,14 @@ def areas(folder):
     return out
 fig, axes = plt.subplots(1, 2, figsize=(12, 4))
 for ax, c in zip(axes, [0, 1]):
-    for ds, s in [("ifs", "test"), ("dfire", "test"), ("zen", "test")]:
+    for ds, s in [("indoor", "test"), ("dfire", "test"), ("zen", "test")]:
         if not (PROC / ds / s / "labels").exists(): continue
         a = areas(PROC / ds / s)[c]
         ax.hist(np.log10(np.array(a) + 1e-3), bins=40, alpha=0.5, density=True, label=f"{ds} (n={len(a)})")
     ax.set_title(f"{CLASSES[c]} box area, log10(% of image)"); ax.legend()
 fig.tight_layout(); fig.savefig(AUD / "box_area_hist.png", dpi=110); plt.show()
 """),
-    md("## 6. Package results\n\nUpload `data_audit.zip` to the project chat."),
+    md("## 6. Package results\n\nPut `data_audit.zip` in the shared Drive folder."),
     code("""
 zip_folder(AUD, RESULTS / "data_audit.zip")
 """),
@@ -151,44 +163,51 @@ zip_folder(AUD, RESULTS / "data_audit.zip")
 save("02_leakage_check.ipynb", header("02 · Data leakage check", """
 Looks for the same or nearly the same image in more than one split, which inflates test scores:
 
-1. **Perceptual hash (pHash)** near-duplicates (Hamming distance ≤ 4 of 64 bits) inside IFireSmoke and across IFireSmoke and D-Fire.
+1. **Perceptual hash (pHash)** near-copies (Hamming distance ≤ 10 of 64 bits), inside the main dataset and across datasets.
 2. **Roboflow filename check:** Roboflow exports name files `original_jpg.rf.<hash>.jpg`; the same original in two splits is leakage.
-3. Writes **clean test lists** (leaked images removed). Notebook 05 scores every model on both the full and the clean test set.
+3. Shows how much leakage the published split had, and checks that our new split has none left.
+4. Writes **clean test lists** (leaked images removed). Notebook 05 scores every model on both the full and the clean test set.
 
 Run time: about 10 minutes on CPU. Run notebook 01 first in the same session (or let this notebook download the data again).
 """) + [
     code("""
 yamls = prepare_all()
 LEAK = RESULTS / "leakage"; LEAK.mkdir(parents=True, exist_ok=True)
-HAMMING = 4
-groups = {"ifs_train": PROC/"ifs"/"train", "ifs_val": PROC/"ifs"/"val", "ifs_test": PROC/"ifs"/"test",
+HAMMING = NEAR_COPY_BITS
+groups = {"indoor_train": PROC/"indoor"/"train", "indoor_val": PROC/"indoor"/"val", "indoor_test": PROC/"indoor"/"test",
           "dfire_train_sub": PROC/"dfire"/"train_sub", "dfire_val_sub": PROC/"dfire"/"val_sub", "dfire_test": PROC/"dfire"/"test"}
 if (PROC / "zen" / "test" / "images").exists():
     groups["zen_test"] = PROC / "zen" / "test"
 """),
     md("## 1. Hash every image"),
     code("""
-import imagehash
-from PIL import Image
 from tqdm.auto import tqdm
-recs = []
+recs, hashes = [], []
 for g, folder in groups.items():
-    for p in tqdm(list_images(folder / "images"), desc=g):
-        try:
-            h = imagehash.phash(Image.open(p).convert("RGB"))
-        except Exception:
-            continue
-        recs.append({"group": g, "name": p.name, "path": str(p), "hash": np.packbits(h.hash.flatten())})
-H = np.stack([r["hash"] for r in recs])  # N x 8 bytes
+    ps = list_images(folder / "images")
+    hashes.append(image_hashes(ps))
+    recs += [{"group": g, "name": p.name} for p in ps]
+    print(g, len(ps))
+H = np.concatenate(hashes)  # N x 8 bytes
 G = np.array([r["group"] for r in recs]); NAMES = np.array([r["name"] for r in recs])
 print(len(recs), "images hashed")
 """),
-    md("## 2. Near-duplicate pairs across groups"),
+    md("## 2. Leakage in the published split\n\nPublished test photos that had a near-copy in the published training or validation photos. Our preparation step fixes this by splitting the photos again in groups."),
     code("""
-POP = np.array([bin(i).count("1") for i in range(256)], np.uint8)
+prep = json.loads((PROC / "indoor" / "done.json").read_text())
+gone = pd.DataFrame(prep["published_leaks"], columns=["test_image", "copy_in", "copy", "bits"])
+gone.to_csv(LEAK / "published_split_leaks.csv", index=False)
+n = prep["before"]["test"]
+before_after = pd.DataFrame([{"split": "published", **prep["before"], "leaked test photos": len(gone), "leaked %": round(100 * len(gone) / n, 1)}])
+before_after.to_csv(LEAK / "published_split_summary.csv", index=False)
+print(MAIN_NAME, "| groups:", prep["groups"], "| largest group:", prep["largest_group"], "| new split:", prep["after"], "| split ID:", prep["split_id"])
+before_after
+"""),
+    md("## 3. Near-copy pairs that remain across groups"),
+    code("""
 pairs = []
 for i in tqdm(range(0, len(H), 256)):
-    d = POP[np.bitwise_xor(H[i:i+256, None, :], H[None, :, :])].sum(-1)  # chunk x N hamming distances
+    d = hamming(H[i:i+256], H)  # chunk x N hamming distances
     a, b = np.nonzero(d <= HAMMING)
     for x, y in zip(a + i, b):
         if x < y and G[x] != G[y]:
@@ -198,33 +217,32 @@ pairs.to_csv(LEAK / "near_duplicate_pairs.csv", index=False)
 summary = pairs.groupby(["group_a", "group_b"]).size().rename("pairs").reset_index()
 summary
 """),
-    md("## 3. Roboflow source-image check"),
+    md("## 4. Roboflow source-image check"),
     code("""
-rf = re.compile(r"^(.*)_(jpg|jpeg|png|bmp)\\.rf\\.[0-9a-f]+$", re.I)
 base = pd.DataFrame({"group": G, "name": NAMES})
-base["source"] = [rf.match(Path(n).stem).group(1) if rf.match(Path(n).stem) else None for n in NAMES]
-ifs = base[base.group.str.startswith("ifs") & base.source.notna()]
-multi = ifs.groupby("source").group.nunique()
+base["source"] = [source_name(n) for n in NAMES]
+indoor = base[base.group.str.startswith("indoor") & base.source.notna()]
+multi = indoor.groupby("source").group.nunique()
 leaky_sources = set(multi[multi > 1].index)
-print(f"Roboflow-named IFireSmoke images: {len(ifs)} | source images appearing in more than one split: {len(leaky_sources)}")
-rf_leaks = ifs[ifs.source.isin(leaky_sources)].sort_values("source")
+print(f"Roboflow-named photos in the main dataset: {len(indoor)} | source images appearing in more than one split: {len(leaky_sources)}")
+rf_leaks = indoor[indoor.source.isin(leaky_sources)].sort_values("source")
 rf_leaks.to_csv(LEAK / "roboflow_same_source.csv", index=False)
 rf_leaks.head(20)
 """),
-    md("## 4. Leakage table and clean test lists\n\nA test image is removed from the clean list if it has a near-duplicate or the same Roboflow source in any training or validation group (IFireSmoke or the D-Fire subsets, because the mixed and fine-tuned models train on those)."),
+    md("## 5. Leakage table and clean test lists\n\nA test image is removed from the clean list if it has a near-duplicate or the same Roboflow source in any training or validation group (the main dataset or the D-Fire subsets, because the mixed and fine-tuned models train on those)."),
     code("""
-train_like = {"ifs_train", "ifs_val", "dfire_train_sub", "dfire_val_sub"}
+train_like = {"indoor_train", "indoor_val", "dfire_train_sub", "dfire_val_sub"}
 def leaked(test_group):
     bad = set()
     for _, r in pairs.iterrows():
         if r.group_a == test_group and r.group_b in train_like: bad.add(r.name_a)
         if r.group_b == test_group and r.group_a in train_like: bad.add(r.name_b)
-    if test_group == "ifs_test":
-        t = base[(base.group == "ifs_test") & base.source.isin(leaky_sources)]
+    if test_group == "indoor_test":
+        t = base[(base.group == "indoor_test") & base.source.isin(leaky_sources)]
         bad |= set(t.name)
     return bad
 table = []
-for tg in [g for g in ["ifs_test", "dfire_test", "zen_test"] if g in groups]:
+for tg in [g for g in ["indoor_test", "dfire_test", "zen_test"] if g in groups]:
     names = set(base[base.group == tg].name)
     bad = leaked(tg)
     (LEAK / f"{tg}_clean.txt").write_text("\\n".join(sorted(names - bad)))
@@ -232,7 +250,7 @@ for tg in [g for g in ["ifs_test", "dfire_test", "zen_test"] if g in groups]:
 table = pd.DataFrame(table); table.to_csv(LEAK / "leakage_table.csv", index=False)
 table
 """),
-    md("## 5. Examples of leaked pairs (for the report)"),
+    md("## 6. Examples of leaked pairs (for the report)"),
     code("""
 import cv2
 ex = pairs[pairs.group_a.str.contains("test") | pairs.group_b.str.contains("test")].head(6)
@@ -259,17 +277,20 @@ One notebook for every detector run. **Only edit the settings cell**, then Run A
 
 | Run | RUN | MODEL | DATA | other settings |
 |---|---|---|---|---|
-| R1 | `y5s_ifs` | `yolov5s` | `ifs` | |
-| R2 | `y8n_ifs` | `yolov8n` | `ifs` | |
-| R3 | `y11n_ifs` | `yolo11n` | `ifs` | |
-| R4 | `y26n_ifs` | `yolo26n` | `ifs` | |
-| R5 | `y26n_cbam_ifs` | `yolo26n-cbam` | `ifs` | |
-| R6 | `y26n_noaug_ifs` | `yolo26n` | `ifs` | `AUGMENT = False` |
-| R7 | `y26n_ft_dfire` | `yolo26n` | `dfire_ft` | `FINETUNE_FROM` = R4's best.pt, `FREEZE = 10`, `EPOCHS = 30` |
-| R7b | `y11n_ft_dfire` | `yolo11n` | `dfire_ft` | `FINETUNE_FROM` = R3's best.pt, `FREEZE = 10`, `EPOCHS = 30` |
-| R8 | `y26n_mixed` | `yolo26n` | `mixed` | `FIRE_AUG = True`, `EPOCHS` = half of the indoor runs |
-| R9 | `y5s_paperhyp_ifs` | `yolov5s` | `ifs` | `PAPER_HYP = True` |
-| R10 "ours" | `y26n_cbam_mixed` | `yolo26n-cbam` | `mixed` | `FIRE_AUG = True`, `EPOCHS` = same as R8 |
+| R1 | `y5s_indoor` | `yolov5s` | `indoor` | |
+| R2 | `y8n_indoor` | `yolov8n` | `indoor` | |
+| R3 | `y11n_indoor` | `yolo11n` | `indoor` | |
+| R4 | `y26n_indoor` | `yolo26n` | `indoor` | |
+| R5 | `y26n_cbam_indoor` | `yolo26n-cbam` | `indoor` | |
+| R6 | `y26n_noaug_indoor` | `yolo26n` | `indoor` | `AUGMENT = False` |
+| R7 | `y26n_ft_dfire` | `yolo26n` | `dfire_ft` | `FINETUNE_FROM = "y26n_indoor"`, `FREEZE = 10`, `EPOCHS = 30` |
+| R7b | `y11n_ft_dfire` | `yolo11n` | `dfire_ft` | `FINETUNE_FROM = "y11n_indoor"`, `FREEZE = 10`, `EPOCHS = 30` |
+| R8 | `y26n_mixed` | `yolo26n` | `mixed` | `FIRE_AUG = True`, `EPOCHS = 50` |
+| R9 | `y5s_paperhyp_indoor` | `yolov5s` | `indoor` | `PAPER_HYP = True` |
+| R10 "ours" | `y26n_cbam_mixed` | `yolo26n-cbam` | `mixed` | `FIRE_AUG = True`, `EPOCHS = 50` |
+
+`indoor` is the main indoor dataset (Home-fire). For R7 and R7b, the notebook finds the earlier `best.pt` by its run name: on Colab
+in your Drive, on a laptop in `runs/`, and on Kaggle in the results you attach with **Add Input**.
 
 **Smoke test first:** set `SMOKE_TEST = True` to run 1 epoch and print the projected time for the full run.
 
@@ -278,15 +299,15 @@ All runs: image size 416, SGD with lr0 0.01, patience 100, seed 42, COCO-pretrai
 """) + [
     md("## Settings (edit this cell only)"),
     code("""
-RUN = "y26n_ifs"          # unique run name, see the table above
+RUN = "y26n_indoor"          # unique run name, see the table above
 MODEL = "yolo26n"         # yolov5s | yolov8n | yolo11n | yolo26n | yolo26n-cbam
-DATA_NAME = "ifs"         # ifs | dfire_ft | mixed
+DATA_NAME = "indoor"         # indoor | dfire_ft | mixed
 EPOCHS = 100
 IMGSZ = 416
 BATCH = 16                # use 8 on a GPU with 4 GB
 AUGMENT = True            # False = augmentation ablation (R6)
 FIRE_AUG = False          # True = extra blur / noise / low light / haze augmentation (R8)
-FINETUNE_FROM = None      # path to a best.pt to start from (R7, R7b)
+FINETUNE_FROM = None      # run name (or path to a best.pt) to start from (R7, R7b)
 FREEZE = None             # 10 freezes the backbone while fine-tuning
 PAPER_HYP = False         # YOLOv5 only: the paper's GA-tuned hyperparameters (R9)
 SMOKE_TEST = False        # True = 1 epoch, prints projected time
@@ -294,6 +315,8 @@ SEED = 42
 """),
     md("## Prepare data"),
     code("""
+if FINETUNE_FROM:
+    FINETUNE_FROM = find_weights(FINETUNE_FROM)   # checked first, so a wrong name fails before the downloads
 need_dfire = True   # D-Fire is also needed for the quick cross-domain check at the end
 yamls = prepare_all(need_dfire=need_dfire)
 data_yaml = yamls[DATA_NAME]
@@ -340,7 +363,7 @@ else:
         args["augmentations"] = fire_augmentations()
     YOLO(str(start)).train(**args)
 minutes = (time.time() - t0) / 60
-settings = dict(run=run_name, model=MODEL, data=DATA_NAME, epochs=epochs, imgsz=IMGSZ, batch=BATCH, augment=AUGMENT,
+settings = dict(run=run_name, model=MODEL, data=DATA_NAME, main_dataset=MAIN_DATASET, split_id=split_id(), epochs=epochs, imgsz=IMGSZ, batch=BATCH, augment=AUGMENT,
                 fire_aug=FIRE_AUG, finetune_from=str(FINETUNE_FROM), freeze=FREEZE, paper_hyp=PAPER_HYP, seed=SEED,
                 optimizer="SGD", lr0=0.01, train_minutes=round(minutes, 1), **{f"env_{k}": v for k, v in device_info().items()})
 (run_dir / "fsd_meta.json").write_text(json.dumps(settings, indent=2, default=str))
@@ -353,20 +376,20 @@ if SMOKE_TEST:
 best = run_dir / "weights" / "best.pt"
 det = Detector(best, imgsz=IMGSZ)
 sets = test_sets()
-val_key = "dfire_val" if DATA_NAME == "dfire_ft" else "ifs_val"
+val_key = "dfire_val" if DATA_NAME == "dfire_ft" else "indoor_val"
 val_preds = run_predictions(det, sets[val_key] + (sets["dfire_val"] if DATA_NAME == "mixed" else []))
 thr = evaluate(val_preds)["metrics"]["conf_thr"]
 rows = []
-for key in ["ifs_test", "dfire_test", "zen_test"]:
+for key in ["indoor_test", "dfire_test", "zen_test"]:
     if sets.get(key):
         m = evaluate(run_predictions(det, sets[key]), conf_thr=thr)["metrics"]
         rows.append({"run": run_name, "test": key, **m})
-ms = det.time_per_image(sets["ifs_test"])
+ms = det.time_per_image(sets["indoor_test"])
 quick = pd.DataFrame(rows); quick["ms_per_img"] = round(ms, 2)
 quick.to_csv(run_dir / "quick_eval.csv", index=False)
 quick[["run", "test", "conf_thr", "P", "R", "mAP50", "mAP50_95", "fire_R", "smoke_R", "ms_per_img"]].round(3)
 """),
-    md("## Save and package\n\nUpload the zip printed below to the project chat (from Kaggle: version → **Output** tab → download)."),
+    md("## Save and package\n\nPut the zip printed below in the shared Drive folder. Kaggle: version → **Output** tab → download. Colab: it is already in your own Drive, in `fire-smoke-detection/results`."),
     code("""
 row = dict(settings)
 for r in rows:
@@ -382,7 +405,7 @@ zip_folder(run_dir, RESULTS / f"{run_name}.zip")
 # 04 autoencoders
 # ======================================================================================
 save("04_autoencoders_dimred.ipynb", header("04 · Autoencoders and dimensionality reduction", """
-- **Autoencoder (AE):** trained only on IFireSmoke training images. Its reconstruction error is a **domain-shift score**:
+- **Autoencoder (AE):** trained only on the main indoor training images. Its reconstruction error is a **domain-shift score**:
   indoor test images should reconstruct well, D-Fire images worse.
 - **Sparse autoencoder (SAE):** same network with an L1 penalty on a ReLU code, giving sparser, more selective features.
 - **Denoising autoencoder (DAE):** learns to undo noise, blur and darkening. Notebook 05 uses it to test whether denoising
@@ -408,9 +431,9 @@ AE_DIR = RESULTS / "ae"; AE_DIR.mkdir(parents=True, exist_ok=True)
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 seed_everything()
 sets = test_sets()
-train_p = list_images(PROC / "ifs" / "train" / "images")
-X_tr = load_images(train_p, IMG); X_va = load_images(sets["ifs_val"], IMG)
-X_te = load_images(sets["ifs_test"], IMG); X_df = load_images(sets["dfire_test"], IMG)
+train_p = list_images(PROC / "indoor" / "train" / "images")
+X_tr = load_images(train_p, IMG); X_va = load_images(sets["indoor_val"], IMG)
+X_te = load_images(sets["indoor_test"], IMG); X_df = load_images(sets["dfire_test"], IMG)
 print(X_tr.shape, X_va.shape, X_te.shape, X_df.shape)
 to_t = lambda a: torch.from_numpy(a).permute(0, 3, 1, 2).float().div(255)
 ConvAE, DenoisingAE = torch_models()
@@ -453,10 +476,10 @@ def codes_and_err(m, X):
 out = {}
 for name, m in [("ae", ae), ("sae", sae)]:
     m.eval()
-    for key, X in [("ifs_test", X_te), ("dfire_test", X_df)]:
+    for key, X in [("indoor_test", X_te), ("dfire_test", X_df)]:
         out[(name, key)] = codes_and_err(m, X)
 err = pd.concat([pd.DataFrame({"image": [p.name for p in sets[k]], "dataset": k, "ae_err": out[("ae", k)][1], "sae_err": out[("sae", k)][1]})
-                 for k in ["ifs_test", "dfire_test"]])
+                 for k in ["indoor_test", "dfire_test"]])
 err.to_csv(AE_DIR / "recon_error_per_image.csv", index=False)
 """),
     md("## 3. PCA vs autoencoders at the same bottleneck size"),
@@ -467,16 +490,16 @@ flat = lambda X: X.reshape(len(X), -1).astype(np.float32) / 255
 pca = PCA(min(LATENT, len(X_tr) - 1), svd_solver="randomized", random_state=SEED).fit(flat(X_tr))
 def pca_err(X):
     F = flat(X); return ((pca.inverse_transform(pca.transform(F)) - F) ** 2).mean(1)
-pe = {"ifs_test": pca_err(X_te), "dfire_test": pca_err(X_df)}
+pe = {"indoor_test": pca_err(X_te), "dfire_test": pca_err(X_df)}
 rows = []
-for name, e_in, e_out in [("PCA", pe["ifs_test"], pe["dfire_test"]),
-                          ("Autoencoder", out[("ae", "ifs_test")][1], out[("ae", "dfire_test")][1]),
-                          ("Sparse autoencoder", out[("sae", "ifs_test")][1], out[("sae", "dfire_test")][1])]:
+for name, e_in, e_out in [("PCA", pe["indoor_test"], pe["dfire_test"]),
+                          ("Autoencoder", out[("ae", "indoor_test")][1], out[("ae", "dfire_test")][1]),
+                          ("Sparse autoencoder", out[("sae", "indoor_test")][1], out[("sae", "dfire_test")][1])]:
     auc = roc_auc_score(np.r_[np.zeros(len(e_in)), np.ones(len(e_out))], np.r_[e_in, e_out])
     rows.append({"method": name, "latent_dim": LATENT, "MSE_indoor_test": e_in.mean(), "MSE_dfire_test": e_out.mean(),
                  "shift_ratio": e_out.mean() / e_in.mean(), "AUROC_indoor_vs_dfire": auc})
 for name in ["ae", "sae"]:
-    z = out[(name, "ifs_test")][0]
+    z = out[(name, "indoor_test")][0]
     rows[1 if name == "ae" else 2]["pct_codes_near_zero"] = float((np.abs(z) < 1e-3).mean() * 100)
 comp = pd.DataFrame(rows); comp.to_csv(AE_DIR / "pca_vs_ae.csv", index=False)
 print("PCA explained variance with", LATENT, "components:", round(pca.explained_variance_ratio_.sum(), 3))
@@ -484,7 +507,7 @@ comp.round(4)
 """),
     code("""
 fig, ax = plt.subplots(figsize=(7, 4))
-for k, c in [("ifs_test", "tab:blue"), ("dfire_test", "tab:red")]:
+for k, c in [("indoor_test", "tab:blue"), ("dfire_test", "tab:red")]:
     ax.hist(out[("ae", k)][1], bins=50, alpha=0.55, density=True, color=c, label=k)
 ax.set_xlabel("autoencoder reconstruction MSE"); ax.set_title("Domain shift seen by the indoor-trained autoencoder"); ax.legend()
 fig.savefig(AE_DIR / "recon_error_hist.png", dpi=110); plt.show()
@@ -509,11 +532,11 @@ def content(p):
 rng = np.random.RandomState(SEED)
 i_in = rng.choice(len(X_te), min(800, len(X_te)), replace=False); i_out = rng.choice(len(X_df), min(800, len(X_df)), replace=False)
 dom = np.r_[["indoor"] * len(i_in), ["D-Fire"] * len(i_out)]
-cont = np.r_[[content(sets["ifs_test"][i]) for i in i_in], [content(sets["dfire_test"][i]) for i in i_out]]
+cont = np.r_[[content(sets["indoor_test"][i]) for i in i_in], [content(sets["dfire_test"][i]) for i in i_out]]
 fig, axes = plt.subplots(2, 3, figsize=(16, 10))
 feats = {"PCA": np.r_[pca.transform(flat(X_te[i_in])), pca.transform(flat(X_df[i_out]))],
-         "Autoencoder": np.r_[out[("ae", "ifs_test")][0][i_in], out[("ae", "dfire_test")][0][i_out]],
-         "Sparse AE": np.r_[out[("sae", "ifs_test")][0][i_in], out[("sae", "dfire_test")][0][i_out]]}
+         "Autoencoder": np.r_[out[("ae", "indoor_test")][0][i_in], out[("ae", "dfire_test")][0][i_out]],
+         "Sparse AE": np.r_[out[("sae", "indoor_test")][0][i_in], out[("sae", "dfire_test")][0][i_out]]}
 for j, (name, Fz) in enumerate(feats.items()):
     Fz = PCA(min(50, Fz.shape[1], len(Fz) - 1), random_state=SEED).fit_transform(Fz)
     T = TSNE(2, perplexity=min(30, (len(Fz) - 1) / 3), random_state=SEED, init="pca").fit_transform(Fz)
@@ -547,7 +570,7 @@ torch.save(dae.state_dict(), AE_DIR / "dae.pt")
 """),
     code("""
 def psnr(a, b): return 10 * np.log10(1.0 / (np.mean((a.astype(np.float32)/255 - b.astype(np.float32)/255) ** 2) + 1e-12))
-X_te416 = load_images(sets["ifs_test"][:200], 416); rng2 = np.random.default_rng(1)
+X_te416 = load_images(sets["indoor_test"][:200], 416); rng2 = np.random.default_rng(1)
 res = []; dae.eval()
 for kind in ["noise", "blur", "dark", "mixed"]:
     noisy = np.stack([corrupt(x, kind, rng2) for x in X_te416])
@@ -585,8 +608,8 @@ notebook (laptop) or attach them as a Kaggle dataset. The notebook unpacks them.
     md("## Settings"),
     code("""
 INCOMING = [WORK / "incoming"] + ([Path("/kaggle/input")] if IS_KAGGLE else [])
-MAIN_MODEL = "y26n_ifs"          # model used for the robustness and AE-vs-detector analyses
-CAM_MODELS = ["y5s_ifs", "y26n_ifs", "y26n_cbam_ifs", "y26n_cbam_mixed"]
+MAIN_MODEL = "y26n_indoor"          # model used for the robustness and AE-vs-detector analyses
+CAM_MODELS = ["y5s_indoor", "y26n_indoor", "y26n_cbam_indoor", "y26n_cbam_mixed"]
 IMGSZ = 416
 """),
     code("""
@@ -601,6 +624,8 @@ for root in INCOMING:
     for b in root.rglob("best.pt"):        # already-unpacked run folders (e.g. Kaggle datasets)
         tgt = RUNS / b.parent.parent.name
         if not tgt.exists(): shutil.copytree(b.parent.parent, tgt)
+    for mark, name in [("leakage_table.csv", "leakage"), ("dae.pt", "ae")]:   # Kaggle unpacks uploaded zips by itself
+        for f in root.rglob(mark): shutil.copytree(f.parent, RESULTS / name, dirs_exist_ok=True)
 models = {p.parent.parent.name: p for p in sorted(RUNS.glob("*/weights/best.pt")) if "smoketest" not in str(p)}
 print("models found:", list(models))
 sets = test_sets(); print({k: len(v) for k, v in sets.items()})
@@ -611,12 +636,14 @@ import pickle
 rows, PRED = [], {}
 for run, w in models.items():
     meta = json.loads((w.parent.parent / "fsd_meta.json").read_text()) if (w.parent.parent / "fsd_meta.json").exists() else {}
+    if meta.get("split_id") != split_id():
+        print(f"WARNING: {run} was trained on a different split ({meta.get('split_id')}, here {split_id()}), so its indoor scores are not comparable.")
     det = Detector(w, imgsz=IMGSZ)
-    data = meta.get("data", "ifs")
-    val = sets["dfire_val"] if data == "dfire_ft" else sets["ifs_val"] + (sets["dfire_val"] if data == "mixed" else [])
+    data = meta.get("data", "indoor")
+    val = sets["dfire_val"] if data == "dfire_ft" else sets["indoor_val"] + (sets["dfire_val"] if data == "mixed" else [])
     thr = evaluate(run_predictions(det, val))["metrics"]["conf_thr"]
-    ms = det.time_per_image(sets["ifs_test"])
-    for key in ["ifs_test", "ifs_test_clean", "dfire_test", "dfire_test_clean", "zen_test", "zen_test_clean"]:
+    ms = det.time_per_image(sets["indoor_test"])
+    for key in ["indoor_test", "indoor_test_clean", "dfire_test", "dfire_test_clean", "zen_test", "zen_test_clean"]:
         if not sets.get(key): continue
         base_key = key.replace("_clean", "")
         if (run, base_key) not in PRED:
@@ -624,7 +651,7 @@ for run, w in models.items():
         preds = {p: v for p, v in PRED[(run, base_key)].items() if Path(p) in set(sets[key])}
         ev = evaluate(preds, conf_thr=thr)
         rows.append({"run": run, "model": meta.get("model"), "train_data": data, "test": key, "ms_per_img": round(ms, 2), **ev["metrics"]})
-        if key in ("ifs_test", "dfire_test", "zen_test"):
+        if key in ("indoor_test", "dfire_test", "zen_test"):
             pd.DataFrame(ev["per_image"]).to_csv(EV / f"per_image_{run}_{key}.csv", index=False)
     print("done", run)
 M = pd.DataFrame(rows); M.to_csv(EV / "metrics_all.csv", index=False)
@@ -633,11 +660,11 @@ M[["run", "test", "conf_thr", "P", "R", "F1", "mAP50", "mAP50_95", "fire_R", "sm
 """),
     md("## 2. Generalization gap (indoor test minus D-Fire test)"),
     code("""
-piv = M[M.test.isin(["ifs_test", "dfire_test", "zen_test"])].pivot_table(index="run", columns="test", values=["mAP50", "smoke_R"])
+piv = M[M.test.isin(["indoor_test", "dfire_test", "zen_test"])].pivot_table(index="run", columns="test", values=["mAP50", "smoke_R"])
 for other in ["dfire_test", "zen_test"]:
     if ("mAP50", other) in piv.columns:
-        piv[("gap_" + other, "mAP50")] = piv[("mAP50", "ifs_test")] - piv[("mAP50", other)]
-        piv[("gap_" + other, "smoke_R")] = piv[("smoke_R", "ifs_test")] - piv[("smoke_R", other)]
+        piv[("gap_" + other, "mAP50")] = piv[("mAP50", "indoor_test")] - piv[("mAP50", other)]
+        piv[("gap_" + other, "smoke_R")] = piv[("smoke_R", "indoor_test")] - piv[("smoke_R", other)]
 piv.to_csv(EV / "generalization_gap.csv"); piv.round(3)
 """),
     md("## 3. Denoising-autoencoder robustness test"),
@@ -645,8 +672,8 @@ piv.to_csv(EV / "generalization_gap.csv"); piv.round(3)
 dae_w = RESULTS / "ae" / "dae.pt"
 if MAIN_MODEL in models and dae_w.exists():
     det = Detector(models[MAIN_MODEL], imgsz=IMGSZ)
-    thr = evaluate(run_predictions(det, sets["ifs_val"]))["metrics"]["conf_thr"]
-    src = sets["ifs_test"]
+    thr = evaluate(run_predictions(det, sets["indoor_val"]))["metrics"]["conf_thr"]
+    src = sets["indoor_test"]
     cor = corrupt_folder(src, DATA / "robust" / "corrupted")
     den = denoise_folder(dae_w, cor, DATA / "robust" / "denoised")
     rob = []
@@ -664,7 +691,7 @@ ae_csv = RESULTS / "ae" / "recon_error_per_image.csv"
 if ae_csv.exists() and MAIN_MODEL in models:
     err = pd.read_csv(ae_csv)
     parts = []
-    for key in ["ifs_test", "dfire_test"]:
+    for key in ["indoor_test", "dfire_test"]:
         pi = pd.read_csv(EV / f"per_image_{MAIN_MODEL}_{key}.csv"); pi["image"] = pi.image.map(lambda s: Path(s).name); pi["dataset"] = key
         parts.append(pi)
     J = pd.concat(parts).merge(err, on=["image", "dataset"])
@@ -689,7 +716,7 @@ def pick_examples(run, key, k=2):
 import cv2
 cams = [r for r in CAM_MODELS if r in models]
 if MAIN_MODEL in models and cams:
-    for key in ["ifs_test", "dfire_test"]:
+    for key in ["indoor_test", "dfire_test"]:
         ex = pick_examples(MAIN_MODEL, key)
         if not ex: continue
         dets = {r: Detector(models[r], imgsz=IMGSZ) for r in cams}

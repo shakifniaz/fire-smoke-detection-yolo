@@ -51,14 +51,15 @@ while training. Batch 16 fits in 8 GB (RTX 5070). On the 4 GB RTX 3050 Ti use `B
 1. Sign in at https://www.kaggle.com, then **Settings → Phone verification** (needed for GPUs and internet).
 2. **Create → New Notebook → File → Import Notebook**, upload the `.ipynb` from `notebooks/`.
 3. Right panel: **Session options → Accelerator: GPU T4 x2 (or P100)**, **Internet: On**.
-4. Optional, faster D-Fire: **Add Input** → search `smoke-fire-detection-yolo` → Add.
+4. **Add Input** → search `home-fire-dataset` (by pengbo00) and `smoke-fire-detection-yolo` (by sayedgamal99) → Add both. If you skip this, the notebook downloads them.
 5. Short runs: Run All. Long runs: **Save Version → Save & Run All (Commit)**. It keeps running with the browser closed
    (up to 12 hours). Download the zip from the version's **Output** tab.
 
 Kaggle shows each account's weekly GPU hours on the profile page; a T4 x2 session counts as one session.
 
-## Hugging Face (only if the download asks)
+## Google Colab
 
-If notebook 01 says IFireSmoke is gated: open https://huggingface.co/datasets/shahriar-5/IFireSmoke, accept the terms,
-create a read token at https://huggingface.co/settings/tokens, then in a notebook cell run
-`from huggingface_hub import login; login()` and paste the token.
+1. Open https://colab.research.google.com, then **File → Upload notebook** and choose the `.ipynb` from `notebooks/`.
+2. **Runtime → Change runtime type** → choose the GPU (G4, or T4 on a free account) → Save.
+3. **Runtime → Run all**. Allow access to Google Drive when asked. The datasets download by themselves; nothing needs uploading.
+4. Keep the tab open while it trains. Trained models and zips are saved in your Drive, in the folder `fire-smoke-detection`.

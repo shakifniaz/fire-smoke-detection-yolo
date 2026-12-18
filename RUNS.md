@@ -1,35 +1,37 @@
 # Run sheet
 
-Roles: **A** = data and leakage, Kaggle account. **B** = RTX 5070 laptop owner, runs the YOLO26n line.
-**C** = Shakif, Kaggle account (no local runs), older models, autoencoders and evaluation.
+**A** = Shakif, Kaggle. **B** = Google Colab with a G4 GPU. **C** = RTX 5070 laptop, or Kaggle.
 
-All runs use notebook `03_train_detector.ipynb`; only the settings cell changes. Hours are estimates; the smoke test replaces them.
+All detector runs use `03_train_detector.ipynb`. Only the settings cell changes. Start from the original notebook each time, so old
+settings don't carry over.
 
-| Run | Settings to change | Who / where | When | Est. time |
-|---|---|---|---|---|
-| Audit | notebook 01 | C, Kaggle | Sun night | 15 min |
-| Leakage | notebook 02 | C, Kaggle | Sun night | 10 min |
-| Smoke test | `SMOKE_TEST = True`, MODEL `yolo26n` | B, 5070 laptop | Sun night | 5 min |
-| Smoke test | `SMOKE_TEST = True`, MODEL `yolov5s` | A, Kaggle | Sun night | 5 min |
-| R4 | `RUN = "y26n_ifs"`, `MODEL = "yolo26n"` | B, 5070 laptop | Sun overnight | ~0.5 h |
-| R5 | `RUN = "y26n_cbam_ifs"`, `MODEL = "yolo26n-cbam"` | B, 5070 laptop | Sun overnight, after R4 | ~0.6 h |
-| R1 | `RUN = "y5s_ifs"`, `MODEL = "yolov5s"` | A, Kaggle (commit) | Sun overnight | ~1.5 h |
-| R2 | `RUN = "y8n_ifs"`, `MODEL = "yolov8n"` | C, Kaggle (commit) | Sun overnight | ~1 h |
-| R3 | `RUN = "y11n_ifs"`, `MODEL = "yolo11n"` | C, Kaggle (second commit) | Sun overnight | ~1 h |
-| R6 | `RUN = "y26n_noaug_ifs"`, `MODEL = "yolo26n"`, `AUGMENT = False` | B, 5070 laptop | Mon | ~0.5 h |
-| R7 | `RUN = "y26n_ft_dfire"`, `MODEL = "yolo26n"`, `DATA_NAME = "dfire_ft"`, `FINETUNE_FROM = RUNS/"y26n_ifs"/"weights"/"best.pt"`, `FREEZE = 10`, `EPOCHS = 30` | B, 5070 laptop | Mon | ~0.3 h |
-| R7b | `RUN = "y11n_ft_dfire"`, `MODEL = "yolo11n"`, `DATA_NAME = "dfire_ft"`, `FINETUNE_FROM` = R3 best.pt, `FREEZE = 10`, `EPOCHS = 30` | A, Kaggle | Mon | ~0.5 h |
-| AE | notebook 04 | C, Kaggle | Mon | ~40 min |
-| R8 | `RUN = "y26n_mixed"`, `MODEL = "yolo26n"`, `DATA_NAME = "mixed"`, `FIRE_AUG = True`, `EPOCHS` = half of R4 | B, 5070 laptop | Mon night | ~1 h |
-| R10 "ours" | `RUN = "y26n_cbam_mixed"`, `MODEL = "yolo26n-cbam"`, `DATA_NAME = "mixed"`, `FIRE_AUG = True`, `EPOCHS` = same as R8 | B, 5070 laptop | Tue morning | ~1.1 h |
-| R9 (optional) | `RUN = "y5s_paperhyp_ifs"`, `MODEL = "yolov5s"`, `PAPER_HYP = True` | A, Kaggle | Mon | ~1.5 h |
-| Eval | notebook 05 with every zip in `incoming/` | C, Kaggle | Tue | ~1 h |
+| Run | Who | Settings to change |
+|---|---|---|
+| Audit | A | notebook 01, nothing to change |
+| Leakage | A | notebook 02, nothing to change |
+| R2 | A | `RUN = "y8n_indoor"`, `MODEL = "yolov8n"` |
+| R3 | A | `RUN = "y11n_indoor"`, `MODEL = "yolo11n"` |
+| R7b | A | `RUN = "y11n_ft_dfire"`, `MODEL = "yolo11n"`, `DATA_NAME = "dfire_ft"`, `EPOCHS = 30`, `FREEZE = 10`, `FINETUNE_FROM = "y11n_indoor"` |
+| R4 | B | nothing, these are the default settings (`y26n_indoor`) |
+| R5 | B | `RUN = "y26n_cbam_indoor"`, `MODEL = "yolo26n-cbam"` |
+| R7 | B | `RUN = "y26n_ft_dfire"`, `DATA_NAME = "dfire_ft"`, `EPOCHS = 30`, `FREEZE = 10`, `FINETUNE_FROM = "y26n_indoor"` |
+| R8 | B | `RUN = "y26n_mixed"`, `DATA_NAME = "mixed"`, `EPOCHS = 50`, `FIRE_AUG = True` |
+| R10 "ours" | B | `RUN = "y26n_cbam_mixed"`, `MODEL = "yolo26n-cbam"`, `DATA_NAME = "mixed"`, `EPOCHS = 50`, `FIRE_AUG = True` |
+| R1 | C | `RUN = "y5s_indoor"`, `MODEL = "yolov5s"` |
+| R6 | C | `RUN = "y26n_noaug_indoor"`, `AUGMENT = False` |
+| R9 (optional) | C | `RUN = "y5s_paperhyp_indoor"`, `MODEL = "yolov5s"`, `PAPER_HYP = True` |
+| Autoencoders | A | notebook 04, nothing to change |
+| Final evaluation | A | notebook 05, with every zip attached |
 
-On Kaggle, `FINETUNE_FROM` must point at an uploaded best.pt: upload the run zip as a private Kaggle dataset, attach it with
-Add Input, and use its path, e.g. `Path("/kaggle/input/<dataset>/y11n_ifs/weights/best.pt")`.
+## Before a long run
 
-**Same settings everywhere:** keep `EPOCHS`, `IMGSZ` and `BATCH` identical across R1 to R6 once the smoke test fixes them.
+1. Set `SMOKE_TEST = True` and run the notebook. It trains for 1 epoch and prints the expected time.
+2. Compare the **split ID** printed under "Prepare data" with the others. It must be the same for everyone.
+3. Set `SMOKE_TEST = False` and run it again.
 
-**Notebook 05 on Kaggle:** upload all run zips plus `leakage.zip` and `ae.zip` as one private Kaggle dataset (Datasets → New Dataset), then attach it with Add Input. The notebook unpacks them.
+## Rules
 
-**After every run:** upload `results/<RUN>.zip` to the project chat.
+- Keep `EPOCHS`, `IMGSZ` and `BATCH` the same across R1 to R6 and R9.
+- Put `results/<RUN>.zip` in the shared Drive folder after every run.
+- **R7b on Kaggle:** upload the R3 zip as a private Kaggle dataset and attach it with **Add Input**. The notebook finds its `best.pt` by the run name.
+- **Notebook 05 on Kaggle:** upload all run zips plus `leakage.zip` and `ae.zip` as one private Kaggle dataset, then attach it with **Add Input**.

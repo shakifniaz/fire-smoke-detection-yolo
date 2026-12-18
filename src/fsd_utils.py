@@ -35,12 +35,17 @@ else:
     WORK = _cwd.parent if _cwd.name == "notebooks" else _cwd
 WORK = Path(os.environ.get("FSD_WORK", WORK))
 
-DATA = WORK / "data"
+# Photos stay on the machine. On Kaggle they go to /tmp so they don't fill the saved output folder.
+DATA = Path("/tmp/fsd_data") if IS_KAGGLE else WORK / "data"
 RAW = DATA / "raw"
 PROC = DATA / "processed"
 YAMLS = DATA / "yaml"
-RESULTS = WORK / "results"
-RUNS = WORK / "runs"
+
+# Runs and results. On Colab they go to Google Drive, because Colab deletes its own files when it disconnects.
+_drive = Path("/content/drive/MyDrive")
+OUT = _drive / "fire-smoke-detection" if IS_COLAB and _drive.exists() else WORK
+RESULTS = OUT / "results"
+RUNS = OUT / "runs"
 for _p in (RAW, PROC, YAMLS, RESULTS, RUNS):
     _p.mkdir(parents=True, exist_ok=True)
 
@@ -48,12 +53,19 @@ CLASSES = ["fire", "smoke"]
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 SEED = 42
 
-IFS_HF_REPO = "shahriar-5/IFireSmoke"  # linked from the paper's data-availability statement
+# Main indoor dataset: "homefire" (public) or "ifiresmoke" (the base paper's dataset, access on request).
+# To switch, change this line and rebuild the notebooks with: python src/build_notebooks.py notebooks
+MAIN_DATASET = "homefire"
+MAIN_NAME = {"homefire": "Home-fire", "ifiresmoke": "IFireSmoke"}[MAIN_DATASET]
+
+HOMEFIRE_KAGGLE = "pengbo00/home-fire-dataset"  # Peng and Kim (2025), CC BY-NC 4.0
+HOMEFIRE_URL = "https://github.com/PengBo0/Home-fire-dataset/releases/download/v1.0.0/{split}.zip"
 DFIRE_KAGGLE = "sayedgamal99/smoke-fire-detection-yolo"  # "Kaggle version" linked from the D-Fire README
 
 ZENODO_URL = "https://zenodo.org/records/15826133/files/Indoor%20Fire%20Smoke.zip?download=1"  # Putra (2025), CC BY 4.0
 DFIRE_TRAIN_SUB = 3000  # D-Fire training images used for fine-tuning and mixed training
 DFIRE_VAL_SUB = 600
+NEAR_COPY_BITS = 10  # two photos whose 64-bit perceptual hashes differ by at most this many bits are near-copies
 
 
 def seed_everything(seed: int = SEED):
@@ -140,13 +152,66 @@ def link_or_copy(src: Path, dst: Path):
             shutil.copy2(src, dst)
 
 
-def extract_zips(folder: Path):
+def extract_zips(folder: Path, delete: bool = False):
     for z in list(Path(folder).rglob("*.zip")):
         target = z.with_suffix("")
         if not target.exists():
             print("extracting", z.name)
+            part = z.with_name(z.stem + "_part")  # renamed only when complete, so a stopped run starts this step again
+            shutil.rmtree(part, ignore_errors=True)
             with zipfile.ZipFile(z) as zf:
-                zf.extractall(target)
+                zf.extractall(part)
+            part.rename(target)
+        if delete:
+            z.unlink()
+
+
+def download_file(url: str, dst: Path, tries: int = 4):
+    """Download to a temporary name, check the size, then rename. Retries if the connection drops."""
+    import urllib.request
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_name(dst.name + ".part")
+    for k in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
+                size = int(r.headers.get("Content-Length") or 0)
+                shutil.copyfileobj(r, f, 1 << 20)
+            if size and part.stat().st_size != size:
+                raise OSError(f"got {part.stat().st_size} of {size} bytes")
+            part.replace(dst)
+            return dst
+        except OSError as e:
+            print(f"download of {dst.name} failed ({e}), attempt {k + 1} of {tries}")
+            time.sleep(5 * (k + 1))
+    raise RuntimeError(f"Could not download {url}. Check the internet connection and run this cell again.")
+
+
+def kaggle_input(name: str) -> Path | None:
+    """Folder of a dataset attached on Kaggle with Add Input, found by part of its name."""
+    level = [Path("/kaggle/input")] if IS_KAGGLE else []
+    for _ in range(4):
+        level = [d for p in level if p.is_dir() for d in sorted(p.iterdir()) if d.is_dir() and d.name not in ("images", "labels")]
+        for d in level:
+            if name in d.name.lower():
+                return d
+    return None
+
+
+def find_weights(src) -> Path:
+    """best.pt for a run name such as "y26n_indoor", or for a direct path to a .pt file."""
+    if str(src).endswith(".pt"):
+        if not Path(src).exists():
+            raise FileNotFoundError(f"{src} not found. Check FINETUNE_FROM in the settings cell.")
+        return Path(src)
+    cands = [RUNS / str(src) / "weights" / "best.pt"]
+    if IS_KAGGLE:
+        cands += sorted(p for p in Path("/kaggle/input").rglob("best.pt") if p.parent.parent.name == str(src))
+    for c in cands:
+        if c.exists():
+            print("starting from", c)
+            return c
+    raise FileNotFoundError(f"No best.pt found for run {src!r}. Train that run first, or (on Kaggle) attach its results with Add Input.")
 
 
 def find_names(root: Path) -> list[str] | None:
@@ -182,7 +247,7 @@ def split_of(path: Path) -> str | None:
 def resolve_names(names: list[str] | None, default: list[str], dataset: str) -> list[str]:
     """Some exports name classes '0', '1'. Then fall back to the order verified by eye for that dataset."""
     if names is None or all(str(n).strip().isdigit() for n in names):
-        print(f"WARNING: {dataset} class names are {names}; using verified order {default}. Check the label overlays in notebook 01.")
+        print(f"{dataset}: no class names in the files, using the order checked by eye: {default}. Notebook 01 shows examples.")
         return default
     return names
 
@@ -203,41 +268,43 @@ def class_map(names: list[str]) -> dict[int, int]:
 # --------------------------------------------------------------------------------------
 # Downloads
 # --------------------------------------------------------------------------------------
-def download_ifiresmoke() -> Path:
-    dst = RAW / "ifiresmoke"
-    if dst.exists() and any(dst.rglob("*.txt")):
-        print("IFireSmoke already downloaded:", dst)
-        return dst
-    try:
-        from huggingface_hub import snapshot_download
-    except ImportError:
-        pip_install("huggingface_hub")
-        from huggingface_hub import snapshot_download
-    print("Downloading IFireSmoke from Hugging Face:", IFS_HF_REPO)
-    try:
-        snapshot_download(IFS_HF_REPO, repo_type="dataset", local_dir=str(dst))
-    except Exception as e:  # gated dataset or no internet
-        raise RuntimeError(
-            "IFireSmoke download failed. If the error says the dataset is gated, open "
-            f"https://huggingface.co/datasets/{IFS_HF_REPO}, accept the terms, create a read token at "
-            "https://huggingface.co/settings/tokens and run: from huggingface_hub import login; login()"
-        ) from e
-    extract_zips(dst)
+def download_homefire() -> Path:
+    attached = kaggle_input("home-fire")
+    if attached:
+        print("Using attached Kaggle input:", attached)
+        return attached
+    dst = RAW / "homefire"
+    for s in ("train", "val", "test"):
+        if not (dst / s).exists():
+            print(f"Downloading Home-fire {s} photos ...")
+            download_file(HOMEFIRE_URL.format(split=s), dst / f"{s}.zip")
+            extract_zips(dst, delete=True)
     return dst
 
 
+def find_ifiresmoke() -> Path:
+    """IFireSmoke is not public, so it is never downloaded here: attach it on Kaggle or copy it into data/raw/ifiresmoke."""
+    attached = kaggle_input("ifiresmoke")
+    if attached:
+        print("Using attached Kaggle input:", attached)
+        return attached
+    dst = RAW / "ifiresmoke"
+    if dst.exists():
+        extract_zips(dst)
+        if any(dst.rglob("*.txt")):
+            return dst
+    raise RuntimeError(f"IFireSmoke needs the authors' permission. Put your copy in {dst}, or attach it on Kaggle as a private dataset named ifiresmoke.")
+
+
 def download_dfire() -> Path:
-    # 1) Kaggle notebook with the dataset attached via "Add Input"
-    if IS_KAGGLE:
-        for cand in Path("/kaggle/input").glob("*"):
-            if "fire" in cand.name.lower() and any(cand.rglob("*.txt")):
-                print("Using attached Kaggle input:", cand)
-                return cand
+    attached = kaggle_input("smoke-fire-detection-yolo")
+    if attached:
+        print("Using attached Kaggle input:", attached)
+        return attached
     dst = RAW / "dfire"
     if dst.exists() and any(dst.rglob("*.txt")):
         print("D-Fire already downloaded:", dst)
         return dst
-    # 2) kagglehub (works on Kaggle; locally it may need a Kaggle API token)
     try:
         import kagglehub
     except ImportError:
@@ -319,24 +386,124 @@ def collect_by_split(root: Path) -> dict[str, list[Path]]:
     return out
 
 
-def prepare_ifiresmoke(force: bool = False) -> dict:
-    root = download_ifiresmoke()
-    if (PROC / "ifs" / "test" / "images").exists() and not force:
-        print("IFireSmoke already processed")
+def image_hashes(paths: list[Path]) -> np.ndarray:
+    """64-bit perceptual hash of each image as 8 bytes. Nearly identical photos get nearly identical hashes."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import imagehash
+    from PIL import Image
+
+    def one(p):
+        with Image.open(p) as im:
+            return np.packbits(imagehash.phash(im.convert("RGB")).hash.flatten())
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 2)) as ex:
+        return np.array(list(ex.map(one, paths)), np.uint8).reshape(-1, 8)
+
+
+def hamming(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Number of different bits between every hash in a and every hash in b."""
+    pop = np.array([bin(i).count("1") for i in range(256)], np.uint8)
+    return pop[np.bitwise_xor(a[:, None, :], b[None, :, :])].sum(-1)
+
+
+def source_name(p: Path) -> str | None:
+    """Original photo name inside a Roboflow export name (original_jpg.rf.<hash>.jpg), else None."""
+    m = re.match(r"^(.*)_(jpg|jpeg|png|bmp)\.rf\.[0-9a-f]+$", Path(p).stem, re.I)
+    return m.group(1) if m else None
+
+
+def group_near_copies(paths: list[Path], H: np.ndarray) -> np.ndarray:
+    """Group id per photo. Photos that are near-copies, directly or through other photos, share one id."""
+    parent = np.arange(len(paths))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(0, len(H), 256):
+        a, c = np.nonzero(hamming(H[i : i + 256], H) <= NEAR_COPY_BITS)
+        for x, y in zip(a + i, c):
+            if x < y:
+                rx, ry = root(x), root(y)
+                parent[max(rx, ry)] = min(rx, ry)
+    first = {}
+    for i, p in enumerate(paths):  # Roboflow versions of one original photo also belong together
+        s = source_name(p)
+        if s:
+            rx, ry = root(first.setdefault(s, i)), root(i)
+            parent[max(rx, ry)] = min(rx, ry)
+    return np.array([root(i) for i in range(len(paths))])
+
+
+def split_groups(group: np.ndarray, target: dict[str, int]) -> np.ndarray:
+    """Give whole groups to splits, largest first, always to the split that is furthest from its target size."""
+    ids, sizes = np.unique(group, return_counts=True)
+    order = np.random.RandomState(SEED).permutation(len(ids))
+    order = order[np.argsort(-sizes[order], kind="stable")]
+    left, where = dict(target), {}
+    for k in order:
+        s = max(left, key=left.get)
+        where[ids[k]] = s
+        left[s] -= int(sizes[k])
+    return np.array([where[g] for g in group])
+
+
+def prepare_indoor(force: bool = False) -> dict:
+    """Main indoor dataset, split again so that near-copies always stay in the same split."""
+    import hashlib
+
+    out, marker = PROC / "indoor", PROC / "indoor" / "done.json"
+    done = json.loads(marker.read_text()) if marker.exists() else {}
+    if done.get("dataset") == MAIN_DATASET and not force:
+        print(f"{MAIN_NAME} already processed | split ID: {done['split_id']}")
     else:
-        names = resolve_names(find_names(root), ["fire", "smoke"], "IFireSmoke")
+        root = download_homefire() if MAIN_DATASET == "homefire" else find_ifiresmoke()
+        names = resolve_names(find_names(root), ["fire", "smoke"], MAIN_NAME)
         splits = collect_by_split(root)
-        print({k: len(v) for k, v in splits.items()})
-        if not splits["test"]:
-            raise RuntimeError("IFireSmoke has no test split folder. Look at the folder layout printed above.")
-        for s, imgs in splits.items():
-            build_split(imgs, names, PROC / "ifs" / s)
-    return {s: len(list_images(PROC / "ifs" / s / "images")) for s in ("train", "val", "test")}
+        before = {k: len(v) for k, v in splits.items()}
+        if not all(before.values()):
+            raise RuntimeError(f"{MAIN_NAME}: expected train, val and test folders in {root}, found {before}")
+        print("Grouping near-copies (a few minutes) ...")
+        paths = sorted((p for v in splits.values() for p in v), key=lambda p: p.name)
+        published = {p: s for s, v in splits.items() for p in v}
+        old = np.array([published[p] for p in paths])
+        H = image_hashes(paths)
+        group = group_near_copies(paths, H)
+        new = split_groups(group, before)
+        # leakage in the published split: test photos with a direct near-copy in the published train or val photos
+        test, rest = np.nonzero(old == "test")[0], np.nonzero(old != "test")[0]
+        leaks = []
+        for i in test:
+            d = hamming(H[i : i + 1], H[rest])[0]
+            if d.min() <= NEAR_COPY_BITS:
+                j = rest[d.argmin()]
+                leaks.append({"test_image": paths[i].name, "copy_in": old[j], "copy": paths[j].name, "bits": int(d.min())})
+        shutil.rmtree(out, ignore_errors=True)
+        after = {}
+        for s in ("train", "val", "test"):
+            after[s] = build_split([p for p, n in zip(paths, new) if n == s], names, out / s)
+        split_id = hashlib.md5("".join(f"{p.name}:{s};" for p, s in zip(paths, new)).encode()).hexdigest()[:8]
+        marker.write_text(json.dumps({"dataset": MAIN_DATASET, "split_id": split_id, "before": before, "after": after,
+                                      "groups": int(len(np.unique(group))), "largest_group": int(np.unique(group, return_counts=True)[1].max()),
+                                      "published_leaks": leaks}))
+        print(f"{MAIN_NAME}: {len(leaks)} of {before['test']} published test photos had a near-copy in training or validation")
+        print(f"{MAIN_NAME}: {len(paths)} photos in {len(np.unique(group))} groups, split again as {after}")
+        if abs(after["test"] - before["test"]) > 0.25 * before["test"]:
+            print("WARNING: the new test split is far from its planned size. Tell the team before training.")
+        print(f"Split ID: {split_id}. It must be the same for every team member.")
+    return {s: len(list_images(out / s / "images")) for s in ("train", "val", "test")}
+
+
+def split_id() -> str:
+    return json.loads((PROC / "indoor" / "done.json").read_text())["split_id"]
 
 
 def prepare_dfire(force: bool = False) -> dict:
     root = download_dfire()
-    if (PROC / "dfire" / "test" / "images").exists() and not force:
+    if (PROC / "dfire" / "done").exists() and not force:
         print("D-Fire already processed")
     else:
         names = resolve_names(find_names(root), ["smoke", "fire"], "D-Fire")  # D-Fire's original order is 0=smoke, 1=fire
@@ -350,6 +517,7 @@ def prepare_dfire(force: bool = False) -> dict:
         build_split(splits["train"], names, PROC / "dfire" / "train_sub", max_n=DFIRE_TRAIN_SUB)
         build_split(splits["val"], names, PROC / "dfire" / "val_sub", max_n=DFIRE_VAL_SUB)
         build_split(splits["test"], names, PROC / "dfire" / "test")
+        (PROC / "dfire" / "done").write_text("ok")
     return {s: len(list_images(PROC / "dfire" / s / "images")) for s in ("train_sub", "val_sub", "test")}
 
 
@@ -358,12 +526,9 @@ def download_zenodo_indoor() -> Path:
     if dst.exists() and any(p for p in dst.rglob("*") if p.suffix.lower() in IMG_EXT):
         print("Zenodo indoor already downloaded:", dst)
         return dst
-    import urllib.request
-
-    dst.mkdir(parents=True, exist_ok=True)
     z = dst / "indoor_fire_smoke.zip"
     print("Downloading Zenodo Indoor Fire Smoke (200 MB) ...")
-    urllib.request.urlretrieve(ZENODO_URL, z)
+    download_file(ZENODO_URL, z)
     extract_zips(dst)
     return dst
 
@@ -371,7 +536,7 @@ def download_zenodo_indoor() -> Path:
 def prepare_zenodo_indoor(force: bool = False) -> dict:
     """Second, independent indoor dataset. Test-only: all of its images form one external indoor test set."""
     out = PROC / "zen" / "test"
-    if (out / "images").exists() and not force:
+    if (PROC / "zen" / "done").exists() and not force:
         print("Zenodo indoor already processed")
     else:
         root = download_zenodo_indoor()
@@ -384,6 +549,7 @@ def prepare_zenodo_indoor(force: bool = False) -> dict:
         if not has_txt and not xml_idx:
             raise RuntimeError("Zenodo dataset: no YOLO txt or VOC xml labels found. Check that the zip was fully extracted (expected train, valid and test folders, each with images and labels).")
         build_split(imgs, names, out, xml_idx=xml_idx)
+        (PROC / "zen" / "done").write_text("ok")
     return {"test": len(list_images(out / "images"))}
 
 
@@ -392,15 +558,15 @@ def write_yamls() -> dict[str, Path]:
 
     P = lambda *a: str(PROC.joinpath(*a, "images"))  # noqa: E731
     cfgs = {
-        # indoor training and testing (the paper's setting)
-        "ifs": {"train": P("ifs", "train"), "val": P("ifs", "val"), "test": P("ifs", "test")},
+        # main indoor dataset
+        "indoor": {"train": P("indoor", "train"), "val": P("indoor", "val"), "test": P("indoor", "test")},
         # D-Fire fine-tuning: train on D-Fire subset, test on D-Fire test
         "dfire_ft": {"train": P("dfire", "train_sub"), "val": P("dfire", "val_sub"), "test": P("dfire", "test")},
         # mixed indoor + D-Fire training; test split is indoor (D-Fire test is evaluated separately)
         "mixed": {
-            "train": [P("ifs", "train"), P("dfire", "train_sub")],
-            "val": [P("ifs", "val"), P("dfire", "val_sub")],
-            "test": P("ifs", "test"),
+            "train": [P("indoor", "train"), P("dfire", "train_sub")],
+            "val": [P("indoor", "val"), P("dfire", "val_sub")],
+            "test": P("indoor", "test"),
         },
     }
     out = {}
@@ -415,14 +581,14 @@ def write_yamls() -> dict[str, Path]:
 def test_sets() -> dict[str, list[Path]]:
     """Image lists used by the evaluator."""
     sets = {
-        "ifs_val": list_images(PROC / "ifs" / "val" / "images"),
-        "ifs_test": list_images(PROC / "ifs" / "test" / "images"),
+        "indoor_val": list_images(PROC / "indoor" / "val" / "images"),
+        "indoor_test": list_images(PROC / "indoor" / "test" / "images"),
         "dfire_val": list_images(PROC / "dfire" / "val_sub" / "images"),
         "dfire_test": list_images(PROC / "dfire" / "test" / "images"),
         "zen_test": list_images(PROC / "zen" / "test" / "images"),
     }
     # Clean test lists (from notebook 02) hold file names only, so they work on any machine.
-    for key in ("ifs_test", "dfire_test", "zen_test"):
+    for key in ("indoor_test", "dfire_test", "zen_test"):
         clean = RESULTS / "leakage" / f"{key}_clean.txt"
         if clean.exists():
             names = set(clean.read_text().split())
@@ -432,7 +598,7 @@ def test_sets() -> dict[str, list[Path]]:
 
 def prepare_all(need_dfire: bool = True, need_zenodo: bool = True):
     seed_everything()
-    a = prepare_ifiresmoke()
+    a = prepare_indoor()
     b = prepare_dfire() if need_dfire else "skipped"
     if need_zenodo:
         try:
@@ -440,7 +606,7 @@ def prepare_all(need_dfire: bool = True, need_zenodo: bool = True):
         except Exception as e:  # never block the main pipeline on the optional third dataset
             print("WARNING: Zenodo indoor test set not prepared:", e)
     y = write_yamls()
-    print("IFireSmoke:", a)
+    print(f"Main indoor dataset ({MAIN_NAME}):", a)
     print("D-Fire:", b)
     print("yaml files:", {k: str(v) for k, v in y.items()})
     return y
@@ -477,8 +643,9 @@ def split_stats(folder: Path) -> dict:
 # Training helpers
 # --------------------------------------------------------------------------------------
 YOLOV5_DIR = WORK / "yolov5"
+YOLOV5_COMMIT = "7b7e2590c33eae63b03e4207247ba28d2f1f8212"  # fixed version, so every team member runs the same code
 
-# GA-tuned hyperparameters reported by Sozol et al. (2025), as shown on our presentation slide.
+# GA-tuned hyperparameters reported by Sozol et al. (2025).
 # Parameters the paper does not list keep YOLOv5's hyp.scratch-low defaults.
 PAPER_HYP = {
     "lr0": 0.01, "lrf": 0.01, "momentum": 0.98, "weight_decay": 0.00051,
@@ -491,7 +658,13 @@ NO_AUG = {"hsv_h": 0.0, "hsv_s": 0.0, "hsv_v": 0.0, "degrees": 0.0, "translate":
 
 def setup_yolov5():
     if not YOLOV5_DIR.exists():
-        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ultralytics/yolov5", str(YOLOV5_DIR)], check=True)
+        part = YOLOV5_DIR.with_name("yolov5_part")
+        shutil.rmtree(part, ignore_errors=True)
+        for cmd in (["init", "-q", str(part)],
+                    ["-C", str(part), "fetch", "-q", "--depth", "1", "https://github.com/ultralytics/yolov5", YOLOV5_COMMIT],
+                    ["-C", str(part), "checkout", "-q", "FETCH_HEAD"]):
+            subprocess.run(["git", *cmd], check=True)
+        part.rename(YOLOV5_DIR)
     pip_install("-r", str(YOLOV5_DIR / "requirements.txt"))
     return YOLOV5_DIR
 
@@ -1032,4 +1205,4 @@ def overlay(rgb: np.ndarray, cam: np.ndarray, alpha: float = 0.45) -> np.ndarray
     return (rgb * (1 - alpha) + hm * alpha).astype(np.uint8)
 
 
-print("fsd_utils loaded | WORK =", WORK)
+print("fsd_utils loaded | runs and results are saved in", OUT)
