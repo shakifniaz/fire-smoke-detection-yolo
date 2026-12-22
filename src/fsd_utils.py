@@ -1,10 +1,4 @@
-"""Shared helpers for the indoor fire and smoke detection project.
-
-Every notebook writes this file next to itself and imports it, so each notebook
-runs on its own on Kaggle, Colab or a local laptop.
-
-Canonical classes everywhere: 0 = fire, 1 = smoke.
-"""
+"""Shared helpers for the indoor fire and smoke detection project."""
 from __future__ import annotations
 
 import json
@@ -20,28 +14,22 @@ from pathlib import Path
 
 import numpy as np
 
-# --------------------------------------------------------------------------------------
-# Paths and environment
-# --------------------------------------------------------------------------------------
-IS_KAGGLE = Path("/kaggle").exists()
+IS_KAGGLE = "google.colab" not in sys.modules and Path("/kaggle/working").exists()
 IS_COLAB = "google.colab" in sys.modules
 IS_WINDOWS = os.name == "nt"
 
 if IS_KAGGLE:
     WORK = Path("/kaggle/working")
 else:
-    # Local: the project folder is the parent of the notebooks folder, or the cwd.
     _cwd = Path.cwd()
     WORK = _cwd.parent if _cwd.name == "notebooks" else _cwd
 WORK = Path(os.environ.get("FSD_WORK", WORK))
 
-# Photos stay on the machine. On Kaggle they go to /tmp so they don't fill the saved output folder.
 DATA = Path("/tmp/fsd_data") if IS_KAGGLE else WORK / "data"
 RAW = DATA / "raw"
 PROC = DATA / "processed"
 YAMLS = DATA / "yaml"
 
-# Runs and results. On Colab they go to Google Drive, because Colab deletes its own files when it disconnects.
 _drive = Path("/content/drive/MyDrive")
 OUT = _drive / "fire-smoke-detection" if IS_COLAB and _drive.exists() else WORK
 RESULTS = OUT / "results"
@@ -53,19 +41,17 @@ CLASSES = ["fire", "smoke"]
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 SEED = 42
 
-# Main indoor dataset: "homefire" (public) or "ifiresmoke" (the base paper's dataset, access on request).
-# To switch, change this line and rebuild the notebooks with: python src/build_notebooks.py notebooks
 MAIN_DATASET = "homefire"
 MAIN_NAME = {"homefire": "Home-fire", "ifiresmoke": "IFireSmoke"}[MAIN_DATASET]
 
-HOMEFIRE_KAGGLE = "pengbo00/home-fire-dataset"  # Peng and Kim (2025), CC BY-NC 4.0
+HOMEFIRE_KAGGLE = "pengbo00/home-fire-dataset"
 HOMEFIRE_URL = "https://github.com/PengBo0/Home-fire-dataset/releases/download/v1.0.0/{split}.zip"
-DFIRE_KAGGLE = "sayedgamal99/smoke-fire-detection-yolo"  # "Kaggle version" linked from the D-Fire README
+DFIRE_KAGGLE = "sayedgamal99/smoke-fire-detection-yolo"
 
-ZENODO_URL = "https://zenodo.org/records/15826133/files/Indoor%20Fire%20Smoke.zip?download=1"  # Putra (2025), CC BY 4.0
-DFIRE_TRAIN_SUB = 3000  # D-Fire training images used for fine-tuning and mixed training
+ZENODO_URL = "https://zenodo.org/records/15826133/files/Indoor%20Fire%20Smoke.zip?download=1"
+DFIRE_TRAIN_SUB = 3000
 DFIRE_VAL_SUB = 600
-NEAR_COPY_BITS = 10  # two photos whose 64-bit perceptual hashes differ by at most this many bits are near-copies
+NEAR_COPY_BITS = 10
 
 
 def seed_everything(seed: int = SEED):
@@ -102,7 +88,6 @@ def device_info() -> dict:
 
 
 def default_workers() -> int:
-    # Windows notebooks are fragile with many dataloader processes.
     return 2 if IS_WINDOWS else min(8, os.cpu_count() or 2)
 
 
@@ -110,9 +95,6 @@ def pip_install(*pkgs: str):
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=False)
 
 
-# --------------------------------------------------------------------------------------
-# Small file helpers
-# --------------------------------------------------------------------------------------
 def list_images(folder: Path) -> list[Path]:
     return sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in IMG_EXT)
 
@@ -146,7 +128,7 @@ def link_or_copy(src: Path, dst: Path):
     try:
         os.symlink(src.resolve(), dst)
     except (OSError, NotImplementedError):
-        try:  # Windows without symlink rights: a hard link costs no extra disk space on the same drive
+        try:
             os.link(src.resolve(), dst)
         except OSError:
             shutil.copy2(src, dst)
@@ -157,7 +139,7 @@ def extract_zips(folder: Path, delete: bool = False):
         target = z.with_suffix("")
         if not target.exists():
             print("extracting", z.name)
-            part = z.with_name(z.stem + "_part")  # renamed only when complete, so a stopped run starts this step again
+            part = z.with_name(z.stem + "_part")
             shutil.rmtree(part, ignore_errors=True)
             with zipfile.ZipFile(z) as zf:
                 zf.extractall(part)
@@ -265,9 +247,6 @@ def class_map(names: list[str]) -> dict[int, int]:
     return m
 
 
-# --------------------------------------------------------------------------------------
-# Downloads
-# --------------------------------------------------------------------------------------
 def download_homefire() -> Path:
     attached = kaggle_input("home-fire")
     if attached:
@@ -321,9 +300,6 @@ def download_dfire() -> Path:
         ) from e
 
 
-# --------------------------------------------------------------------------------------
-# Building the canonical processed datasets
-# --------------------------------------------------------------------------------------
 def voc_index(root: Path) -> dict[str, Path]:
     """stem -> Pascal VOC .xml file, for datasets that ship VOC labels instead of YOLO txt."""
     return {x.stem: x for x in Path(root).rglob("*.xml")}
@@ -350,10 +326,7 @@ def voc_to_yolo(xml: Path) -> np.ndarray:
 
 def build_split(images: list[Path], names: list[str] | None, out: Path, max_n: int | None = None, seed: int = SEED,
                 xml_idx: dict | None = None):
-    """Copy/link images and write remapped labels into out/images and out/labels.
-
-    YOLO txt labels are remapped with `names`; images without a txt label fall back to a VOC .xml with the same stem.
-    """
+    """Copy/link images and write remapped labels into out/images and out/labels."""
     cmap = class_map(names) if names else {}
     images = sorted(images)
     if max_n and len(images) > max_n:
@@ -430,7 +403,7 @@ def group_near_copies(paths: list[Path], H: np.ndarray) -> np.ndarray:
                 rx, ry = root(x), root(y)
                 parent[max(rx, ry)] = min(rx, ry)
     first = {}
-    for i, p in enumerate(paths):  # Roboflow versions of one original photo also belong together
+    for i, p in enumerate(paths):
         s = source_name(p)
         if s:
             rx, ry = root(first.setdefault(s, i)), root(i)
@@ -473,7 +446,6 @@ def prepare_indoor(force: bool = False) -> dict:
         H = image_hashes(paths)
         group = group_near_copies(paths, H)
         new = split_groups(group, before)
-        # leakage in the published split: test photos with a direct near-copy in the published train or val photos
         test, rest = np.nonzero(old == "test")[0], np.nonzero(old != "test")[0]
         leaks = []
         for i in test:
@@ -497,6 +469,47 @@ def prepare_indoor(force: bool = False) -> dict:
     return {s: len(list_images(out / s / "images")) for s in ("train", "val", "test")}
 
 
+def published_lists() -> dict[str, list[Path]]:
+    """Home-fire's published split, used only to measure how much near-copies raise the scores."""
+    out, cache = PROC / "indoor", PROC / "indoor" / "published.json"
+    here = {p.name: p for s in ("train", "val", "test") for p in list_images(out / s / "images")}
+    if not cache.exists():
+        splits = {s: sorted(p.name for p in v) for s, v in collect_by_split(download_homefire()).items()}
+        assert sorted(n for v in splits.values() for n in v) == sorted(here), "The published split does not match the processed photos"
+        ours = sorted(p.name for p in list_images(out / "test" / "images"))
+        train = set(splits["train"])
+        other = [n for n in ours if n not in train]
+        print("Looking for near-copies in the published training set (a few minutes) ...")
+        H = image_hashes([here[n] for n in splits["train"]])
+        near = {n for n, h in zip(other, image_hashes([here[n] for n in other])) if hamming(h[None], H).min() <= NEAR_COPY_BITS}
+        cache.write_text(json.dumps({**splits, "seen_test": [n for n in ours if n in train],
+                                     "near_test": [n for n in other if n in near], "new_test": [n for n in other if n not in near]}))
+    d = {k: [here[n] for n in v] for k, v in json.loads(cache.read_text()).items()}
+    for s in ("train", "val", "test"):
+        (YAMLS / f"published_{s}.txt").write_text("\n".join(str(p) for p in d[s]) + "\n", encoding="utf-8")
+    sets = {"published_val": d["val"], "published_test": d["test"], **{k: d[k] for k in ("seen_test", "near_test", "new_test")}}
+    print("Published split:", {"train": len(d["train"]), **{k: len(v) for k, v in sets.items()}})
+    return sets
+
+
+def planted_lists(percent: int) -> dict[str, list[Path]]:
+    """Our split with a known leak: percent % of our test photos replace the same number of training photos."""
+    tr, te = (sorted(list_images(PROC / "indoor" / s / "images"), key=lambda p: p.name) for s in ("train", "test"))
+    random.Random(SEED).shuffle(tr)
+    random.Random(SEED).shuffle(te)
+    k = min(round(len(te) * percent / 100), len(tr))
+    (YAMLS / f"planted{percent}_train.txt").write_text("\n".join(str(p) for p in sorted(te[:k] + tr[k:])) + "\n", encoding="utf-8")
+    print(f"Planted {k} of {len(te)} test photos in the {len(tr)} training photos")
+    return {"planted_test": te[:k], "other_test": te[k:]}
+
+
+def leak_lists(data: str) -> dict[str, list[Path]]:
+    """Extra photo groups for the leakage experiments, empty for every normal run."""
+    if data == "indoor_published":
+        return published_lists()
+    return planted_lists(int(data.removeprefix("indoor_planted"))) if data.startswith("indoor_planted") else {}
+
+
 def split_id() -> str:
     return json.loads((PROC / "indoor" / "done.json").read_text())["split_id"]
 
@@ -506,10 +519,12 @@ def prepare_dfire(force: bool = False) -> dict:
     if (PROC / "dfire" / "done").exists() and not force:
         print("D-Fire already processed")
     else:
-        names = resolve_names(find_names(root), ["smoke", "fire"], "D-Fire")  # D-Fire's original order is 0=smoke, 1=fire
+        names = resolve_names(find_names(root), ["smoke", "fire"], "D-Fire")
         splits = collect_by_split(root)
         print({k: len(v) for k, v in splits.items()})
-        if not splits["val"]:  # some versions ship only train/test: carve val from train
+        if not splits["train"] or not splits["test"]:
+            raise RuntimeError(f"No D-Fire photos found in {root}. On Kaggle, remove that input and add smoke-fire-detection-yolo by sayedgamal99.")
+        if not splits["val"]:
             rng = random.Random(SEED)
             tr = sorted(splits["train"])
             rng.shuffle(tr)
@@ -540,7 +555,6 @@ def prepare_zenodo_indoor(force: bool = False) -> dict:
         print("Zenodo indoor already processed")
     else:
         root = download_zenodo_indoor()
-        # data.yaml says names ['0', '1']; boxes drawn on 28 single-class images showed 0 = fire, 1 = smoke
         names = resolve_names(find_names(root), ["fire", "smoke"], "Zenodo indoor")
         imgs = [p for p in list_images(root) if "labels" not in p.parts and "__MACOSX" not in p.parts]
         xml_idx = voc_index(root)
@@ -556,18 +570,18 @@ def prepare_zenodo_indoor(force: bool = False) -> dict:
 def write_yamls() -> dict[str, Path]:
     import yaml
 
-    P = lambda *a: str(PROC.joinpath(*a, "images"))  # noqa: E731
+    P = lambda *a: str(PROC.joinpath(*a, "images"))
     cfgs = {
-        # main indoor dataset
         "indoor": {"train": P("indoor", "train"), "val": P("indoor", "val"), "test": P("indoor", "test")},
-        # D-Fire fine-tuning: train on D-Fire subset, test on D-Fire test
         "dfire_ft": {"train": P("dfire", "train_sub"), "val": P("dfire", "val_sub"), "test": P("dfire", "test")},
-        # mixed indoor + D-Fire training; test split is indoor (D-Fire test is evaluated separately)
         "mixed": {
             "train": [P("indoor", "train"), P("dfire", "train_sub")],
             "val": [P("indoor", "val"), P("dfire", "val_sub")],
             "test": P("indoor", "test"),
         },
+        "indoor_published": {s: str(YAMLS / f"published_{s}.txt") for s in ("train", "val", "test")},
+        **{f"indoor_planted{n}": {"train": str(YAMLS / f"planted{n}_train.txt"), "val": P("indoor", "val"), "test": P("indoor", "test")}
+           for n in (25, 50)},
     }
     out = {}
     for name, d in cfgs.items():
@@ -587,7 +601,6 @@ def test_sets() -> dict[str, list[Path]]:
         "dfire_test": list_images(PROC / "dfire" / "test" / "images"),
         "zen_test": list_images(PROC / "zen" / "test" / "images"),
     }
-    # Clean test lists (from notebook 02) hold file names only, so they work on any machine.
     for key in ("indoor_test", "dfire_test", "zen_test"):
         clean = RESULTS / "leakage" / f"{key}_clean.txt"
         if clean.exists():
@@ -603,7 +616,7 @@ def prepare_all(need_dfire: bool = True, need_zenodo: bool = True):
     if need_zenodo:
         try:
             print("Zenodo indoor:", prepare_zenodo_indoor())
-        except Exception as e:  # never block the main pipeline on the optional third dataset
+        except Exception as e:
             print("WARNING: Zenodo indoor test set not prepared:", e)
     y = write_yamls()
     print(f"Main indoor dataset ({MAIN_NAME}):", a)
@@ -612,9 +625,6 @@ def prepare_all(need_dfire: bool = True, need_zenodo: bool = True):
     return y
 
 
-# --------------------------------------------------------------------------------------
-# Dataset statistics (for the audit table)
-# --------------------------------------------------------------------------------------
 def split_stats(folder: Path) -> dict:
     imgs = list_images(Path(folder) / "images")
     n_inst = [0, 0]
@@ -639,14 +649,9 @@ def split_stats(folder: Path) -> dict:
     }
 
 
-# --------------------------------------------------------------------------------------
-# Training helpers
-# --------------------------------------------------------------------------------------
 YOLOV5_DIR = WORK / "yolov5"
-YOLOV5_COMMIT = "7b7e2590c33eae63b03e4207247ba28d2f1f8212"  # fixed version, so every team member runs the same code
+YOLOV5_COMMIT = "7b7e2590c33eae63b03e4207247ba28d2f1f8212"
 
-# GA-tuned hyperparameters reported by Sozol et al. (2025).
-# Parameters the paper does not list keep YOLOv5's hyp.scratch-low defaults.
 PAPER_HYP = {
     "lr0": 0.01, "lrf": 0.01, "momentum": 0.98, "weight_decay": 0.00051,
     "warmup_epochs": 2.6604, "warmup_momentum": 0.8, "box": 0.04702, "cls": 0.39525, "obj": 1.187,
@@ -719,7 +724,6 @@ head:
   - [-1, 1, CBAM, [256]] # 25 attention on P5
   - [[17, 21, 25], 1, Detect, [nc]]
 """
-# pretrained yolo26n layer index -> index in the CBAM model
 CBAM_SHIFT = {17: 18, 18: 19, 19: 20, 20: 22, 21: 23, 22: 24, 23: 26}
 
 
@@ -741,7 +745,7 @@ def build_cbam_init(out: Path | None = None) -> Path:
     ycfg = YAMLS / "yolo26n-cbam.yaml"
     ycfg.write_text(CBAM_YAML)
     m = YOLO(str(ycfg))
-    YOLO("yolo26n.pt")  # downloads the pretrained weights if needed
+    YOLO("yolo26n.pt")
     ck = torch.load("yolo26n.pt", map_location="cpu", weights_only=False)
     src = (ck.get("ema") or ck["model"]).float().state_dict()
     tgt = m.model.state_dict()
@@ -808,9 +812,6 @@ def zip_folder(folder: Path, out_zip: Path, skip_ext=(".cache",)) -> Path:
     return out_zip
 
 
-# --------------------------------------------------------------------------------------
-# Unified evaluator: the same matching and metrics for YOLOv5 and Ultralytics models
-# --------------------------------------------------------------------------------------
 IOU_THRS = np.linspace(0.5, 0.95, 10)
 
 
@@ -823,8 +824,6 @@ class Detector:
         self.weights = str(weights)
         self.imgsz = imgsz
         self.device = device if device is not None else (0 if torch.cuda.is_available() else "cpu")
-        # Checkpoints from the original YOLOv5 repo cannot be unpickled without that repo, so the kind comes
-        # from the argument or the file path (runs from notebook 03 are named y5s_... / yolov5s_...).
         meta = Path(self.weights).parent.parent / "fsd_meta.json"
         if kind is None and meta.exists():
             kind = "yolov5" if json.loads(meta.read_text()).get("model") == "yolov5s" else "ultralytics"
@@ -901,10 +900,7 @@ def box_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def match(pred: np.ndarray, gt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Greedy one-to-one matching per IoU threshold (same rule as Ultralytics' validator).
-
-    Returns tp (n_pred, 10) bool and, for IoU 0.5, the index of the matched prediction for each GT (-1 if missed).
-    """
+    """Greedy one-to-one matching per IoU threshold (same rule as Ultralytics' validator)."""
     tp = np.zeros((len(pred), len(IOU_THRS)), bool)
     gt_hit = -np.ones(len(gt), int)
     if len(pred) == 0 or len(gt) == 0:
@@ -975,7 +971,7 @@ def evaluate(preds: dict, conf_thr: float | None = None, nc: int = 2) -> dict:
     conf = np.concatenate(all_conf) if all_conf else np.zeros(0)
     pcls = np.concatenate(all_cls) if all_cls else np.zeros(0)
     tcls = np.concatenate(tcls) if tcls else np.zeros(0)
-    try:  # Ultralytics' own AP routine, so numbers line up with what papers using Ultralytics report
+    try:
         from ultralytics.utils.metrics import ap_per_class
 
         out = ap_per_class(tp, conf, pcls, tcls)
@@ -1004,7 +1000,6 @@ def evaluate(preds: dict, conf_thr: float | None = None, nc: int = 2) -> dict:
     P, R = pr_at(conf_thr)
     F1 = 2 * P * R / (P + R + 1e-9)
     present = np.array([(tcls == c).sum() > 0 for c in range(nc)]) if len(tcls) else np.ones(nc, bool)
-    # per-image recall at the operating point (used to relate autoencoder error to detector misses)
     for p, pr in preds.items():
         gt = gts[p]
         keep = pr[pr[:, 4] >= conf_thr]
@@ -1027,9 +1022,6 @@ def evaluate(preds: dict, conf_thr: float | None = None, nc: int = 2) -> dict:
     return {"metrics": res, "per_image": per_image}
 
 
-# --------------------------------------------------------------------------------------
-# Image corruption (for the denoising autoencoder robustness test)
-# --------------------------------------------------------------------------------------
 def corrupt(img: np.ndarray, kind: str, rng: np.random.Generator) -> np.ndarray:
     """img: HxWx3 uint8 RGB. kind in {'noise', 'blur', 'dark', 'mixed'}."""
     import cv2
@@ -1044,9 +1036,6 @@ def corrupt(img: np.ndarray, kind: str, rng: np.random.Generator) -> np.ndarray:
     return np.clip(x, 0, 255).astype(np.uint8)
 
 
-# --------------------------------------------------------------------------------------
-# Autoencoders (notebook 04) and the denoising autoencoder used in notebook 05
-# --------------------------------------------------------------------------------------
 def torch_models():
     import torch
     import torch.nn as nn
@@ -1058,10 +1047,7 @@ def torch_models():
         return nn.Sequential(nn.ConvTranspose2d(ci, co, 4, 2, 1), nn.BatchNorm2d(co), nn.LeakyReLU(0.1))
 
     class ConvAE(nn.Module):
-        """Convolutional autoencoder with a vector bottleneck (128x128 input -> latent -> 128x128).
-
-        sparse=True puts a ReLU on the code so an L1 penalty can drive units to exactly zero.
-        """
+        """Convolutional autoencoder with a vector bottleneck (128x128 input -> latent -> 128x128)."""
 
         def __init__(self, latent=128, img=128, sparse=False):
             super().__init__()
@@ -1084,16 +1070,36 @@ def torch_models():
             return self.decode(z), z
 
     class DenoisingAE(nn.Module):
-        """Fully convolutional denoising autoencoder: works on any image size divisible by 4."""
+        """Denoising autoencoder for any image size divisible by 4. It first measures the whole photo (brightness, contrast,"""
 
         def __init__(self, ch=64):
             super().__init__()
-            self.enc = nn.Sequential(nn.Conv2d(3, ch, 3, 1, 1), nn.LeakyReLU(0.1), block(ch, ch), block(ch, ch * 2))
-            self.dec = nn.Sequential(up(ch * 2, ch), up(ch, ch), nn.Conv2d(ch, 3, 3, 1, 1))
+            act = nn.LeakyReLU(0.1)
+            self.e1 = nn.Sequential(nn.Conv2d(3, ch, 3, 1, 1), act)
+            self.e2 = nn.Sequential(nn.Conv2d(ch, ch, 3, 2, 1), act)
+            self.e3 = nn.Sequential(nn.Conv2d(ch, ch * 2, 3, 2, 1), act)
+            self.d2 = nn.Sequential(nn.ConvTranspose2d(ch * 2, ch, 4, 2, 1), act)
+            self.d1 = nn.Sequential(nn.ConvTranspose2d(ch, ch, 4, 2, 1), act)
+            self.out = nn.Conv2d(ch, 3, 3, 1, 1)
+            self.ctx = nn.Sequential(nn.Linear(15, 64), nn.ReLU(), nn.Linear(64, ch * 4))
+            nn.init.zeros_(self.ctx[2].weight)
+            nn.init.zeros_(self.ctx[2].bias)
+
+        @staticmethod
+        def photo_stats(x):
+            small = nn.functional.avg_pool2d(x, 4)
+            grain = (x - nn.functional.avg_pool2d(x, 3, 1, 1)).abs()
+            return torch.cat([x.mean((2, 3)), x.std((2, 3)), small.amax((2, 3)), torch.quantile(small.flatten(2), 0.95, 2),
+                              grain.mean((2, 3)) * 10], 1)
 
         def forward(self, x):
-            # predicts a correction added to the input, which keeps fine detail
-            return torch.clamp(x + self.dec(self.enc(x)), 0, 1)
+            a = self.e1(x)
+            b = self.e2(a)
+            z = self.e3(b)
+            gain, shift = self.ctx(self.photo_stats(x))[:, :, None, None].chunk(2, 1)
+            z = z * (1 + gain) + shift
+            y = x + self.out(self.d1(self.d2(z) + b) + a)
+            return y if self.training else y.clamp(0, 1)
 
     return ConvAE, DenoisingAE
 
@@ -1119,7 +1125,10 @@ def denoise_folder(dae_weights: Path, src: list[Path], out_dir: Path, size: int 
     _, DenoisingAE = torch_models()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     m = DenoisingAE().to(dev).eval()
-    m.load_state_dict(torch.load(dae_weights, map_location=dev))
+    state = torch.load(dae_weights, map_location=dev)
+    if "ctx.0.weight" not in state:
+        raise RuntimeError(f"{dae_weights} comes from the first version of the denoiser. Use the ae.zip from the updated autoencoder notebook.")
+    m.load_state_dict(state)
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
     (out_dir / "labels").mkdir(parents=True, exist_ok=True)
     outs = []
@@ -1158,18 +1167,15 @@ def corrupt_folder(src: list[Path], out_dir: Path, kind: str = "mixed", size: in
     return outs
 
 
-# --------------------------------------------------------------------------------------
-# EigenCAM (gradient-free class activation map; suits YOLO, whose outputs are not a single class score)
-# --------------------------------------------------------------------------------------
 def eigencam(det: "Detector", img_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Returns (rgb image at imgsz, heatmap in [0, 1]) averaged over the three feature maps entering the Detect head."""
     import cv2
     import torch
 
     if det.kind == "yolov5":
-        net = det.model.model.model  # AutoShape -> DetectMultiBackend -> DetectionModel
+        net = det.model.model.model
     else:
-        net = det.model.model  # YOLO -> DetectionModel
+        net = det.model.model
     head = net.model[-1]
     feats = []
     h = head.register_forward_pre_hook(lambda mod, inp: feats.extend([t.detach().float() for t in inp[0]]))
@@ -1183,7 +1189,7 @@ def eigencam(det: "Detector", img_path: Path) -> tuple[np.ndarray, np.ndarray]:
         h.remove()
     cams = []
     for f in feats[:3]:
-        a = f[0].cpu().numpy()  # C, H, W
+        a = f[0].cpu().numpy()
         C, H, W = a.shape
         r = a.reshape(C, -1).T
         r = r - r.mean(0)
