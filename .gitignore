@@ -8,3 +8,7 @@ incoming/
 .ipynb_checkpoints/
 __pycache__/
 notebooks/fsd_utils.py
+
+!app/models/*.pt
+app/outputs/
+app/.gradio/

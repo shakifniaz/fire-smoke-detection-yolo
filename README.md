@@ -13,6 +13,8 @@ NNDL course project extending Sozol, Mondal and Thamrin (2025), *Indoor fire and
 Shared code is in src/fsd_utils.py. Each notebook embeds it, so it runs on Kaggle, Colab or a laptop. After changing it, run
 python src/build_notebooks.py notebooks. Run order and settings: [RUNS.md](RUNS.md). Setup: [SETUP.md](SETUP.md).
 
+The demo app (photos, webcam and video, with the trained weights) is in [app/](app/README.md).
+
 ## Main results (mAP50, %)
 
 | Model | Training data | Home-fire | D-Fire | Zenodo |
